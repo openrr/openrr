@@ -154,12 +154,32 @@ impl From<ShellType> for Shell {
 pub struct RobotCommandExecutor {}
 
 impl RobotCommandExecutor {
+    // `async_recursion` is kept here (although `execute` itself is no longer
+    // recursive) so that the public signature stays unchanged.
     #[async_recursion]
-    #[allow(clippy::only_used_in_recursion)]
     pub async fn execute<L, M, N>(
         &self,
         client: &RobotClient<L, M, N>,
         command: &RobotCommand,
+    ) -> Result<(), OpenrrCommandError>
+    where
+        L: Localization,
+        M: MoveBase,
+        N: Navigation,
+    {
+        self.execute_inner(client, command, &mut Vec::new()).await
+    }
+
+    /// `loading_files` is the stack of (canonicalized) command files that are
+    /// currently being executed by nested `LoadCommands`. It is used to detect
+    /// cyclic `LoadCommands`, which would otherwise recurse forever.
+    #[async_recursion]
+    #[allow(clippy::only_used_in_recursion)]
+    async fn execute_inner<L, M, N>(
+        &self,
+        client: &RobotClient<L, M, N>,
+        command: &RobotCommand,
+        loading_files: &mut Vec<PathBuf>,
     ) -> Result<(), OpenrrCommandError>
     where
         L: Localization,
@@ -324,14 +344,27 @@ impl RobotCommandExecutor {
                 }
             }
             RobotCommand::LoadCommands { command_file_path } => {
-                for command in load_command_file_and_filter(command_file_path.clone())? {
+                let commands = load_command_file_and_filter(command_file_path.clone())?;
+                // The file has just been opened successfully, so canonicalization
+                // only fails in unusual cases; fall back to the given path then.
+                let canonical_path = command_file_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| command_file_path.clone());
+                if loading_files.contains(&canonical_path) {
+                    let mut cycle = loading_files.clone();
+                    cycle.push(canonical_path);
+                    return Err(OpenrrCommandError::CommandFileCycle(cycle));
+                }
+                loading_files.push(canonical_path);
+                for command in commands {
                     let command_parsed_iter = command.split_whitespace();
                     // Parse the command
                     let read_opt = RobotCommand::parse_from(command_parsed_iter);
                     // Execute the parsed command
                     info!("Executing {command}");
-                    self.execute(client, &read_opt).await?;
+                    self.execute_inner(client, &read_opt, loading_files).await?;
                 }
+                loading_files.pop();
             }
             RobotCommand::List => {
                 println!("Raw joint trajectory clients");

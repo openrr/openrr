@@ -130,3 +130,116 @@ async fn test_joint_positions() {
     .unwrap();
     // TODO: check the values
 }
+
+fn write_command_file(path: &std::path::Path, lines: &[String]) {
+    std::fs::write(path, lines.join("\n")).unwrap();
+}
+
+fn load_commands_line(path: &std::path::Path) -> String {
+    format!("dummy load_commands {}", path.display())
+}
+
+fn sample_client() -> RobotClient<Box<DummyLocalization>, Box<DummyMoveBase>, Box<DummyNavigation>>
+{
+    new_joint_client(
+        [
+            "l_shoulder_yaw",
+            "l_shoulder_pitch",
+            "l_shoulder_roll",
+            "l_elbow_pitch",
+            "l_wrist_yaw",
+            "l_wrist_pitch",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect(),
+    )
+}
+
+// https://github.com/openrr/openrr/issues/694
+#[tokio::test]
+async fn test_load_commands_self_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    write_command_file(&a, &["dummy list".to_string(), load_commands_line(&a)]);
+
+    let client = sample_client();
+    let err = RobotCommandExecutor {}
+        .execute(
+            &client,
+            &RobotCommand::LoadCommands {
+                command_file_path: a.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, openrr_command::Error::CommandFileCycle(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("a.txt"), "{err}");
+}
+
+// https://github.com/openrr/openrr/issues/694
+#[tokio::test]
+async fn test_load_commands_indirect_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    write_command_file(&a, &[load_commands_line(&b)]);
+    write_command_file(&b, &["dummy list".to_string(), load_commands_line(&a)]);
+
+    let client = sample_client();
+    let err = RobotCommandExecutor {}
+        .execute(
+            &client,
+            &RobotCommand::LoadCommands {
+                command_file_path: a.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    match &err {
+        openrr_command::Error::CommandFileCycle(cycle) => {
+            assert_eq!(cycle.len(), 3, "{cycle:?}");
+            assert!(cycle[0].ends_with("a.txt"), "{cycle:?}");
+            assert!(cycle[1].ends_with("b.txt"), "{cycle:?}");
+            assert!(cycle[2].ends_with("a.txt"), "{cycle:?}");
+        }
+        _ => panic!("unexpected error: {err:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_load_commands_same_file_sequentially() {
+    let dir = tempfile::tempdir().unwrap();
+    let leaf = dir.path().join("leaf.txt");
+    let mid = dir.path().join("mid.txt");
+    let root = dir.path().join("root.txt");
+    write_command_file(&leaf, &["dummy list".to_string()]);
+    // Loading the same file several times, directly or through another file,
+    // is not a cycle and must keep working.
+    write_command_file(
+        &mid,
+        &[load_commands_line(&leaf), load_commands_line(&leaf)],
+    );
+    write_command_file(
+        &root,
+        &[
+            load_commands_line(&leaf),
+            load_commands_line(&mid),
+            load_commands_line(&mid),
+        ],
+    );
+
+    let client = sample_client();
+    RobotCommandExecutor {}
+        .execute(
+            &client,
+            &RobotCommand::LoadCommands {
+                command_file_path: root,
+            },
+        )
+        .await
+        .unwrap();
+}
