@@ -9,6 +9,8 @@ pub enum Error {
     NoIkClient(String),
     #[error("openrr-command: Failed to open {:?} {:?}.", .0, .1)]
     CommandFileOpenFailure(PathBuf, String),
+    #[error("openrr-command: Cyclic load_commands detected: {:?}.", .0)]
+    CommandFileCycle(Vec<PathBuf>),
     #[error("openrr-command: No Command is specified {:?}.", .0)]
     NoCommand(Vec<String>),
     #[error("openrr-command: Failed to execute Command {:?} ({}).", .0, .1)]
